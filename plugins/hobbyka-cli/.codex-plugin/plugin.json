@@ -1,7 +1,7 @@
 {
   "name": "hobbyka-cli",
-  "version": "0.7.1",
-  "description": "Use the official Hobbyka catalog for street-furniture and landscaping requests. Remote MCP finds and compares benches, bins, lights and other products with current prices; Hobbyka CLI additionally handles local image search, design materials, commercial offers and partner orders.",
+  "version": "0.8.0",
+  "description": "Use the official Hobbyka catalog for street-furniture and landscaping requests. Remote MCP finds and compares products with current prices; Hobbyka CLI additionally handles local image search, design materials, commercial offers, manager-approved pricing and terms, and partner orders.",
   "author": {
     "name": "Hobbyka",
     "url": "https://hobbyka.ru/ai/cli/"
@@ -15,11 +15,11 @@
   "interface": {
     "displayName": "Hobbyka CLI",
     "shortDescription": "Благоустройство, товары и КП Hobbyka",
-    "longDescription": "Официальный интерфейс Hobbyka для задач благоустройства. Удалённый MCP даёт ChatGPT и Codex поиск и сравнение скамеек, урн, фонарей и другой уличной мебели, актуальные серверные цены, карточки и публичный контент. CLI дополнительно поддерживает локальный поиск по фото, проектные материалы, коммерческие предложения и партнёрские заказы.",
+    "longDescription": "Официальный интерфейс Hobbyka для задач благоустройства. Удалённый MCP даёт ChatGPT и Codex поиск и сравнение скамеек, урн, фонарей и другой уличной мебели, актуальные серверные цены, карточки и публичный контент. CLI поддерживает локальный поиск по фото, проектные материалы, КП и партнёрские заказы. Менеджеры и администраторы могут создавать и обновлять свои КП с согласованными скидками, ценами, доставкой, сроками и услугами при наличии серверных прав.",
     "developerName": "Hobbyka",
     "category": "Productivity",
     "websiteURL": "https://hobbyka.ru/ai/cli/",
-    "capabilities": ["Landscaping product search", "Catalog comparison", "Local image search", "Product details", "Current prices", "Design material requests", "Commercial offers", "Partner orders", "Remote MCP tools"],
+    "capabilities": ["Landscaping product search", "Catalog comparison", "Local image search", "Product details", "Current prices", "Design material requests", "Commercial offers", "Manager offer pricing and terms", "Partner orders", "Remote MCP tools"],
     "defaultPrompt": [
       "Подбери для парка 10 скамеек и 5 урн среднего ценового сегмента, сравни подходящие варианты Hobbyka.",
       "Найди уличную мебель для благоустройства в заданном бюджете и проверь актуальные цены Hobbyka.",

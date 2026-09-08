@@ -21,6 +21,153 @@ const run = (args, { env, input = '' } = {}) => new Promise((resolve, reject) =>
   child.stdin.end(input)
 })
 
+test('Создание и ревизия КП менеджера обновляют права, передают условия без потерь и не сохраняют контакт', async (t) => {
+  const requests = []
+  const allowedProfile = { mode: 'admin', roles: ['manager'], scopes: ['offers.internal.create', 'offers.pricing.write', 'partner.offers.write'], capabilities: { admin_offer_write: true } }
+  let currentProfile = allowedProfile
+  let rejectOffer = false
+  let rejectRevision = false
+  const offerId = 'a'.repeat(40)
+  const body = {
+    company: 'Компания только в запросе', inn: '0123456789', contact: { name: 'Контакт только в запросе', phone: '+79991234567', email: 'private@example.test' },
+    items: [{ variant_id: 654, quantity: 2, price: 1500.25, discount: 0, markup: 0, mounting_price: 100, additional_markups: [{ type: 'PERCENT', value: 2.5, name: 'Упаковка' }, { type: 'CURRENCY', value: 0 }] }, { product_id: 321, quantity: 1, discount: 10 }],
+    delivery: { method: 'pickup', city: 'Город клиента', address: 'Адрес клиента', comments: 'Комментарий клиента', price: 0 },
+    terms: { production_time_from: 10, production_time_to: 20, validity_days: 30, prepayment_percent: 0, warranty_months: 12 },
+    services: { assembly_price: 0, installation_price: 350 }, object: { name: 'Объект клиента', city: 'Город объекта', address: 'Адрес объекта', comments: 'Примечание объекта' }
+  }
+  const created = { number: '1-2-3', total: 3450.5, view_url: 'https://example.test/kp/?CODE=test', pdf_url: 'https://example.test/kp/test.pdf' }
+  const revised = { ...created, public_id: 'b'.repeat(40), version: 2, root_public_id: offerId, replaces_public_id: offerId }
+  const server = createServer(async (request, response) => {
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    requests.push({ url: request.url, method: request.method, authorization: request.headers.authorization, userAgent: request.headers['user-agent'], idempotency: request.headers['idempotency-key'], body: chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null })
+    response.setHeader('Content-Type', 'application/json')
+    if (request.url === '/api/partner/v1/profile/') return response.end(JSON.stringify({ data: { ...currentProfile, contact: body.contact, company: body.company } }))
+    if (request.url === '/api/internal/v1/commercial-offers/' && request.method === 'POST') {
+      response.statusCode = rejectOffer ? 422 : 201
+      return response.end(JSON.stringify(rejectOffer ? { error: { code: 'invalid_offer', message: `Недопустимый контакт ${body.contact.email}` } } : { data: { ...created, contact: body.contact, request: body } }))
+    }
+    if (request.url === `/api/partner/v1/commercial-offers/${offerId}/` && request.method === 'PATCH') {
+      response.statusCode = rejectRevision ? 409 : 200
+      return response.end(JSON.stringify(rejectRevision ? { error: { code: 'version_conflict', message: `Конфликт версии КП для ${body.contact.email}`, details: { current_version: 2, contact: body.contact } } } : { data: { ...revised, contact: body.contact, request: body } }))
+    }
+    response.statusCode = 404
+    response.end('{}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const directory = await mkdtemp(path.join(tmpdir(), 'hobbyka-cli-internal-offer-'))
+  const baseUrl = `http://127.0.0.1:${server.address().port}`
+  const statePath = path.join(directory, 'state.json')
+  const env = { HOBBYKA_BASE_URL: baseUrl, HOBBYKA_STATE_FILE: statePath }
+  const saveProfile = async (profile) => writeFile(statePath, JSON.stringify({ version: 1, profiles: { [baseUrl]: { first_request_completed: true, access_token: 'hka_manager_private_token', ...profile } } }))
+  const args = ['offer', 'create', '--internal', '--stdin', '--idempotency-key', 'manager-offer-test']
+  const reviseArgs = ['offer', 'revise', '--internal', '--stdin', '--public-id', offerId, '--expected-version', '1', '--idempotency-key', 'manager-revision-test']
+  // A previously cached denial is replaced by current server permissions for both elevated roles.
+  for (const role of ['manager', 'admin']) {
+    await saveProfile({ mode: 'admin', scopes: [], capabilities: {} })
+    currentProfile = { ...allowedProfile, roles: [role] }
+    const result = await run(args, { env, input: JSON.stringify(body) })
+    assert.equal(result.code, 0, result.stderr)
+    const output = JSON.parse(result.stdout)
+    assert.deepEqual(output.data.data, created)
+    assert.equal(output.guidance.feature_groups.find((group) => group.id === 'commercial_offers').internal_create_available, true)
+    assert.equal(output.idempotency_key, 'manager-offer-test')
+    assert.deepEqual(requests.slice(-2).map(({ url, method }) => [method, url]), [['GET', '/api/partner/v1/profile/'], ['POST', '/api/internal/v1/commercial-offers/']])
+    assert.deepEqual(requests.at(-1).body, body)
+    assert.equal(requests.at(-1).idempotency, 'manager-offer-test')
+    assert.equal(requests.at(-1).authorization, 'Bearer hka_manager_private_token')
+    assert.equal(requests.at(-1).userAgent, `hobbyka-cli/${packageManifest.version}`)
+    const persisted = await readFile(statePath, 'utf8')
+    for (const secret of [body.company, body.inn, ...Object.values(body.contact), ...Object.values(body.object)]) {
+      assert.equal((result.stdout + result.stderr + persisted).includes(secret), false)
+    }
+    assert.equal((result.stdout + result.stderr).includes('hka_manager_private_token'), false)
+    assert.equal((await stat(statePath)).mode & 0o777, 0o600)
+    const revision = await run(reviseArgs, { env, input: JSON.stringify(body) })
+    assert.equal(revision.code, 0, revision.stderr)
+    const revisionOutput = JSON.parse(revision.stdout)
+    assert.equal(revisionOutput.command, 'offer revise')
+    assert.deepEqual(revisionOutput.data.data, revised)
+    assert.equal(revisionOutput.guidance.recommended_next_step.action, 'review_offer_version')
+    const guidance = revisionOutput.guidance.feature_groups.find((group) => group.id === 'commercial_offers')
+    assert.equal(guidance.internal_revise_available, true)
+    assert.equal(guidance.actions.includes('offer revise --internal --stdin'), true)
+    assert.equal(revisionOutput.idempotency_key, 'manager-revision-test')
+    assert.deepEqual(requests.slice(-2).map(({ url, method }) => [method, url]), [['GET', '/api/partner/v1/profile/'], ['PATCH', `/api/partner/v1/commercial-offers/${offerId}/`]])
+    assert.deepEqual(requests.at(-1).body, { ...body, expected_version: 1 })
+    assert.equal(requests.at(-1).idempotency, 'manager-revision-test')
+    assert.equal(requests.at(-1).authorization, 'Bearer hka_manager_private_token')
+    assert.equal(requests.at(-1).userAgent, `hobbyka-cli/${packageManifest.version}`)
+    const revisionState = await readFile(statePath, 'utf8')
+    for (const secret of [body.company, body.inn, ...Object.values(body.contact), ...Object.values(body.object)]) assert.equal((revision.stdout + revision.stderr + revisionState).includes(secret), false)
+    assert.equal((revision.stdout + revision.stderr).includes('hka_manager_private_token'), false)
+  }
+  // Stale local grants cannot authorize a write after removal of role, scope, or feature.
+  const denials = [
+    [{ ...allowedProfile, scopes: ['offers.internal.create'] }, 'insufficient_scope'],
+    [{ ...allowedProfile, scopes: ['offers.pricing.write'] }, 'insufficient_scope'],
+    [{ ...allowedProfile, scopes: undefined }, 'insufficient_scope'],
+    [{ ...allowedProfile, capabilities: { admin_offer_write: false } }, 'feature_disabled'],
+    [{ ...allowedProfile, capabilities: undefined }, 'feature_disabled'],
+    [{ ...allowedProfile, mode: 'partner', roles: ['partner'] }, 'admin_required']
+  ]
+  for (const [profile, expectedCode] of denials) for (const commandArgs of [args, reviseArgs]) {
+    await saveProfile(allowedProfile)
+    currentProfile = profile
+    const before = requests.length
+    const result = await run(commandArgs, { env, input: JSON.stringify(body) })
+    assert.equal(result.code, 4)
+    assert.equal(JSON.parse(result.stderr).error.code, expectedCode)
+    if (expectedCode === 'insufficient_scope') assert.match(JSON.parse(result.stderr).error.message, /повторный вход/u)
+    assert.deepEqual(requests.slice(before).map((entry) => entry.method), ['GET'])
+    assert.equal(JSON.parse(await readFile(statePath, 'utf8')).profiles[baseUrl].access_token, 'hka_manager_private_token')
+  }
+  await saveProfile(allowedProfile)
+  currentProfile = { ...allowedProfile, scopes: ['offers.internal.create', 'offers.pricing.write'] }
+  const beforeMissingRevisionScope = requests.length
+  const missingRevisionScope = await run(reviseArgs, { env, input: JSON.stringify(body) })
+  assert.equal(missingRevisionScope.code, 4)
+  const missingRevisionError = JSON.parse(missingRevisionScope.stderr).error
+  assert.deepEqual(missingRevisionError.details.required_scopes, ['partner.offers.write'])
+  assert.equal(missingRevisionError.details.guidance.feature_groups.find((group) => group.id === 'commercial_offers').internal_revise_available, false)
+  assert.deepEqual(requests.slice(beforeMissingRevisionScope).map((entry) => entry.method), ['GET'])
+  await saveProfile(allowedProfile)
+  currentProfile = allowedProfile
+  const invalidInputs = [{ ...body, inn: 1234567890 }, { ...body, items: [{ product_id: 321, quantity: 1, discount: '10' }] }, { ...body, delivery: { price: false } }, { ...body, terms: [] }, { ...body, services: { assembly_price: null } }, { ...body, discount: 10 }]
+  for (const input of invalidInputs) for (const commandArgs of [args, reviseArgs]) {
+    const before = requests.length
+    const result = await run(commandArgs, { env, input: JSON.stringify(input) })
+    assert.equal(result.code, 2)
+    assert.equal(requests.length, before)
+    assert.equal(result.stderr.includes(body.contact.email), false)
+  }
+  for (const invalidArgs of [['offer', 'create', '--items', '321:1', '--discount', '10'], [...args, '--items', '321:1'], ['offer', 'create', '--internal=false', '--stdin'], ['offer', 'create', '--internal', '--stdin=false'], ['offer', 'create', '--internal', '--stdin', '--delivery-price', '0'], [...reviseArgs, '--items', '321:1'], [...reviseArgs, '--expected-version', '0'], [...reviseArgs, '--expected-version', '1.5'], [...reviseArgs, '--expected-version'], [...reviseArgs, '--public-id', 'invalid-id'], ['offer', 'revise', '--internal', '--stdin', '--public-id', offerId]]) {
+    const before = requests.length
+    assert.equal((await run(invalidArgs, { env, input: JSON.stringify(body) })).code, 2)
+    assert.equal(requests.length, before)
+  }
+  rejectOffer = true
+  const rejected = await run(args, { env, input: JSON.stringify(body) })
+  assert.equal(rejected.code, 5)
+  assert.equal(JSON.parse(rejected.stderr).error.details.idempotency_key, 'manager-offer-test')
+  assert.equal(rejected.stderr.includes(body.contact.email), false)
+  rejectRevision = true
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const conflict = await run(reviseArgs, { env, input: JSON.stringify(body) })
+    assert.equal(conflict.code, 5)
+    const error = JSON.parse(conflict.stderr).error
+    assert.equal(error.code, 'version_conflict')
+    assert.equal(error.details.http_status, 409)
+    assert.equal(error.details.idempotency_key, 'manager-revision-test')
+    assert.equal(requests.at(-1).method, 'PATCH')
+    assert.deepEqual(requests.at(-1).body, { ...body, expected_version: 1 })
+    assert.equal(requests.at(-1).idempotency, 'manager-revision-test')
+    assert.equal(conflict.stderr.includes(body.contact.email), false)
+    assert.equal((await readFile(statePath, 'utf8')).includes(body.contact.email), false)
+  }
+})
+
 test('Hobbyka CLI по умолчанию использует основной сайт hobbyka.ru', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'hobbyka-cli-config-'))
   const result = await run(['config'], { env: { HOBBYKA_STATE_FILE: path.join(directory, 'state.json') } })

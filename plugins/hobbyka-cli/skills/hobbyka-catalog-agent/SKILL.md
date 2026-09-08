@@ -98,7 +98,7 @@ description: "Подбирать товары для благоустройст�
 - `offer create`, `offer list`, `offer status`, `offer revise`, `offer archive`;
 - `order create`, `order list`, `order get`, `order update`, `order cancel`.
 
-Перед изменением получить текущую карточку и передать её `version` как `--expected-version`. При `version_conflict` повторно прочитать объект и согласовать изменение. Цены, скидки и итоги никогда не передавать со стороны CLI.
+Перед изменением получить текущую карточку и передать её `version` как `--expected-version`. При `version_conflict` повторно прочитать объект и согласовать изменение. Для обычного КП `offer create --items` цены, скидки и итоги рассчитывает сервер. Ручные условия менеджера передаются через отдельный маршрут ниже.
 
 ## Административный режим
 
@@ -106,9 +106,37 @@ description: "Подбирать товары для благоустройст�
 
 - Все КП: `admin offers list` и `admin offers get --id <id>`.
 - Все заказы: `admin orders list` и `admin orders get --id <id>`.
+- КП с ручными условиями: `offer create --internal --stdin`, если доступны `admin_offer_write` и scopes `offers.internal.create`, `offers.pricing.write`.
+- Новая версия своего расширенного КП: `offer revise --internal --stdin --public-id <id> --expected-version <n>`, дополнительно требуется `partner.offers.write`.
+
+Перед расширенным КП согласовать с менеджером клиента, позиции и ручные условия. CLI проверяет актуальный профиль перед POST; в `guidance.feature_groups` у `commercial_offers` поля `internal_create_available` и `internal_requirement` описывают доступ отдельно от обычного КП. При отсутствии новых прав объяснить необходимость повторного входа после обновления прав. Автоматически вызывать `auth logout` запрещено; выход согласовать с владельцем текущей сессии.
+
+Пример JSON через стандартный ввод с вымышленными данными; реальные контакты не записывать в команды, журналы, файлы или итоговый ответ:
+
+```bash
+node scripts/hobbyka-cli.mjs offer create --internal --stdin --idempotency-key demo-manager-offer-1 <<'JSON'
+{
+  "company": "Пример компании",
+  "inn": "0123456789",
+  "contact": {"name": "Пример клиента", "email": "client@example.test"},
+  "items": [{"variant_id": 654, "quantity": 2, "discount": 10, "markup": 0}],
+  "delivery": {"method": "delivery_object", "city": "Пример города", "address": "Пример адреса", "price": 0},
+  "terms": {"production_time_from": 10, "production_time_to": 20, "validity_days": 30, "prepayment_percent": 50, "warranty_months": 12},
+  "services": {"assembly_price": 0, "installation_price": 350}
+}
+JSON
+```
+
+Заменить примерные ID на выбранные позиции каталога. Можно передать `phone/email` на верхнем уровне либо `contact.name/phone/email`. `inn` всегда строка. Позиции допускают `product_id` или `variant_id`, `quantity`, `price`, `discount` (0–100%), `markup` (0–1000%), `mounting_price` и `additional_markups: [{type: "CURRENCY"|"PERCENT", value, name?}]`. `delivery` содержит `method`, `city`, `address`, `comments`, `price`; допустимые способы: `pickup_mo`, `pickup_msk`, `pickup` (совместимость), `delivery_object`, `delivery_tk`. `mounting_price` задаёт монтаж за единицу, `services` — общие суммы сборки и установки. `object` содержит `name`, `city`, `address`, `comments`. Сервер проверяет суммы, сроки и прочие ограничения. Числа передавать JSON-числами; нули сохраняются. Не заменять неизвестные поля молчаливым пропуском.
+
+Для повторной отправки того же запроса использовать тот же `--idempotency-key` и JSON; CLI возвращает ключ также при ошибке POST или PATCH. После успеха показать `number`, `total`, `view_url`, `pdf_url`. Создание заказа из расширенного КП предлагать после подтверждения этой возможности сервером.
+
+Перед ревизией прочитать текущее КП, получить `public_id` и `version`, согласовать новые условия. В `offer revise --internal --stdin --public-id <id> --expected-version <n> --idempotency-key <key>` передавать полный JSON по приведённой выше схеме. Скидки, доставка, сроки и услуги должны войти в новую версию; прежние условия автоматически дополнять сервер не обещает. CLI проверяет свежие права и поля `internal_revise_available`/`internal_revise_requirement` в guidance. После успеха показать новую `version`, связь `replaces_public_id` и клиентские ссылки. При `version_conflict` повторно прочитать КП, согласовать изменения и передать актуальную версию с новым ключом для изменённого запроса. После сетевого сбоя повторить прежние JSON, версию и ключ.
 
 Сначала применять узкие фильтры по периоду, номеру, менеджеру, пользователю или статусу. Для деталей запрашивать одну карточку по ID. Отсутствие capability означает, что функция пока недоступна.
 
 Параметр `--recommendation-profile <id>` зарезервирован для будущих служебных рекомендаций Hobbyka. Он не должен заменять или ослаблять явные требования пользователя.
 
 Официальная точка обнаружения, документация и рабочий API находятся на `https://hobbyka.ru`. Этот адрес уже задан в CLI. `HOBBYKA_BASE_URL` использовать только для изолированных локальных или тестовых проверок после подтверждения работоспособности выбранной среды.
+
+Изменение созданного внутреннего КП: `offer revise --internal --stdin --public-id ID --expected-version VERSION`. Передать полный согласованный JSON клиента, позиций и условий. Сервер сохраняет внутренний канал и проверяет права заново; обычный `offer revise --items` предназначен для КП по серверным ценам.

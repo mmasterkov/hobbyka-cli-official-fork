@@ -1,6 +1,6 @@
 # Hobbyka CLI
 
-Официальный открытый самохостящийся пакет Hobbyka для ChatGPT, Codex и других ИИ-агентов. Текущая версия — `0.7.1`.
+Официальный открытый самохостящийся пакет Hobbyka для ChatGPT, Codex и других ИИ-агентов. Текущая версия — `0.8.0`.
 
 Пакет предоставляет CLI для поиска и подбора товаров, запроса проектных материалов у менеджера, безопасной регистрации контакта и подготовки коммерческого предложения по серверным ценам Hobbyka.
 
@@ -43,6 +43,32 @@ codex plugin add hobbyka-cli@hobbyka-public
 > Найди на сайте Hobbyka скамейку для городского парка. Нужно 20 штук, бюджет до 1 000 000 рублей. Покажи варианты с фотографиями и актуальными ценами.
 
 ## Разработка
+
+### КП с условиями менеджера
+
+Обычная команда `offer create --items` создаёт КП по серверным ценам после входа на сайт или сохранения контакта. Менеджеры и администраторы могут передать согласованные ручные условия через `offer create --internal --stdin`, когда сервер включает `admin_offer_write`, а токен имеет права `offers.internal.create` и `offers.pricing.write`. CLI обновляет профиль перед каждым созданием. Если старому токену недостаёт новых прав, потребуется повторный вход через сайт; CLI сохраняет текущую авторизацию до явного выхода.
+
+Пример с вымышленным клиентом (ID товара заменить на выбранный в каталоге):
+
+```bash
+node plugins/hobbyka-cli/skills/hobbyka-catalog-agent/scripts/hobbyka-cli.mjs offer create --internal --stdin --idempotency-key demo-manager-offer-1 <<'JSON'
+{
+  "company": "Пример компании",
+  "inn": "0123456789",
+  "contact": {"name": "Пример клиента", "email": "client@example.test"},
+  "items": [{"variant_id": 654, "quantity": 2, "discount": 10, "markup": 0}],
+  "delivery": {"method": "delivery_object", "city": "Пример города", "address": "Пример адреса", "price": 0},
+  "terms": {"production_time_from": 10, "production_time_to": 20, "validity_days": 30, "prepayment_percent": 50, "warranty_months": 12},
+  "services": {"assembly_price": 0, "installation_price": 350}
+}
+JSON
+```
+
+JSON поддерживает `company`, строковый `inn`, `contact.name/phone/email` либо верхнеуровневые `phone/email`; позиции `items` с `product_id` или `variant_id`, `quantity`, необязательными `price`, `discount` (0–100%), `markup` (0–1000%), `mounting_price`, `additional_markups` (`type: CURRENCY|PERCENT`, `value`, необязательное `name`). Доставка задаётся объектом `delivery` с `method`, необязательными `city`, `address`, `comments`, `price`; объект работ — `object.name/city/address/comments`. Способы доставки: `pickup_mo`, `pickup_msk`, `pickup` (совместимость), `delivery_object`, `delivery_tk`. Пределы сумм и сроки проверяет сервер. `mounting_price` задаёт монтаж за единицу позиции, а `services` — общие суммы сборки и установки.
+
+Контакт и JSON передаются только через стандартный ввод; реальные данные не помещать в аргументы процесса, журналы, файлы или ответ пользователю. Нулевые значения, включая скидку и доставку, передаются без изменений. Для повтора одного запроса использовать тот же `--idempotency-key` и JSON. CLI возвращает ключ также при ошибке POST, чтобы безопасно повторить запрос после неопределённого результата. Успешный ответ содержит номер, итог, `view_url` и `pdf_url` из ответа сервера; исходный JSON и контакт исключены.
+
+Новую версию своего расширенного КП создавать командой `offer revise --internal --stdin --public-id <id> --expected-version <n> --idempotency-key <key>`. Передать полный JSON согласованных условий по той же схеме, включая клиента, товары, скидки, доставку, сроки и услуги. Значения `public-id` и текущей версии получить из карточки КП; ревизия дополнительно требует `partner.offers.write`. CLI обновляет профиль перед PATCH и возвращает новую `version`, `root_public_id`, `replaces_public_id` и ссылки. При `version_conflict` прочитать актуальное КП и согласовать изменения; обновлённый запрос получает новый ключ. Повтор после сетевого сбоя использует прежние JSON, версию и ключ; ключ возвращается также при ошибке PATCH.
 
 ```bash
 npm run check

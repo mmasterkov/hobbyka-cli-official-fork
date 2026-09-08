@@ -7,7 +7,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { buildImageIndex, imageIndexStatus, ImageSearchError, searchImageIndex } from './image-search.mjs'
 
-const VERSION = '0.7.1'
+const VERSION = '0.8.0'
 const DEFAULT_BASE_URL = 'https://hobbyka.ru'
 const DEFAULT_TIMEOUT_MS = 30_000
 const DEFAULT_IMAGE_MODEL = 'timm/vit_large_patch16_siglip_384.v2_webli'
@@ -147,6 +147,10 @@ const canCreateOffer = (profile) => {
   return authenticatedMode(profile) && (hasScope(profile, 'partner.offers.write') || profile.capabilities?.commercial_offer_create === true)
 }
 
+const INTERNAL_OFFER_SCOPES = ['offers.internal.create', 'offers.pricing.write']
+const canCreateInternalOffer = (profile) => authenticatedMode(profile) && profile.mode === 'admin'
+  && INTERNAL_OFFER_SCOPES.every((scope) => hasScope(profile, scope)) && profile.capabilities?.admin_offer_write === true
+
 const accessStatus = (profile) => ({
   mode: authenticatedMode(profile) ? profile.mode : 'public',
   authenticated: authenticatedMode(profile),
@@ -197,8 +201,12 @@ const buildGuidance = (profile, { command = 'help', outcome = 'ready' } = {}) =>
   if (!profile.access_token) accessActions.push('contacts set')
   if (contactRegistered) accessActions.push('contacts clear')
   const offerCreateAvailable = canCreateOffer(profile)
+  const internalOfferCreateAvailable = canCreateInternalOffer(profile)
+  const internalOfferReviseAvailable = internalOfferCreateAvailable && hasScope(profile, 'partner.offers.write')
   const offerActions = []
   if (offerCreateAvailable) offerActions.push('offer create')
+  if (internalOfferCreateAvailable) offerActions.push('offer create --internal --stdin')
+  if (internalOfferReviseAvailable) offerActions.push('offer revise --internal --stdin')
   if (contactRegistered) offerActions.push('offer status')
   if (access.authenticated && hasScope(profile, 'partner.offers.read')) offerActions.push('offer status', 'offer list')
   if (access.authenticated && hasScope(profile, 'partner.offers.write')) offerActions.push('offer revise', 'offer archive')
@@ -212,7 +220,7 @@ const buildGuidance = (profile, { command = 'help', outcome = 'ready' } = {}) =>
     { id: 'catalog', available: true, summary: 'Текстовый и локальный визуальный поиск, сравнение и чтение карточек товаров.', actions: ['search', 'product', 'image-index build', 'image-index status'] },
     { id: 'design_materials', available: true, summary: 'Запрос менеджеру на чертежи, 2D-, 3D-, BIM- и другие материалы по товару.', actions: ['materials request'], requirement: 'ФИО, телефон, email и явное согласие на обработку персональных данных.' },
     { id: 'access', available: true, summary: 'Вход через сайт, проверка режима и безопасное сохранение контакта.', actions: accessActions, requirement: accessActions.includes('contacts set') ? 'Сохранение контакта требует согласия пользователя.' : null },
-    { id: 'commercial_offers', available: true, create_available: offerCreateAvailable, summary: 'Создание и ведение коммерческих предложений.', supported_actions: ['offer create', 'offer status', 'offer list', 'offer revise', 'offer archive'], actions: uniqueOfferActions, requirement: offerRequirement },
+    { id: 'commercial_offers', available: true, create_available: offerCreateAvailable, internal_create_available: internalOfferCreateAvailable, internal_revise_available: internalOfferReviseAvailable, summary: 'Обычное КП по серверным ценам; для менеджеров — создание и новые версии КП с ручной скидкой, ценами, доставкой, сроками и услугами.', supported_actions: ['offer create', 'offer create --internal --stdin', 'offer revise --internal --stdin', 'offer status', 'offer list', 'offer revise', 'offer archive'], actions: uniqueOfferActions, requirement: offerRequirement, internal_requirement: internalOfferCreateAvailable ? null : 'Вход менеджера или администратора через сайт, scopes offers.internal.create и offers.pricing.write и включённая сервером capability admin_offer_write. После обновления прав токена требуется повторный вход.', internal_revise_requirement: internalOfferReviseAvailable ? 'Полный JSON согласованных условий своего КП, public-id и текущая expected-version.' : 'Права создания расширенного КП и partner.offers.write; свой public-id, текущая expected-version и полный JSON условий.' },
     { id: 'orders', available: access.authenticated, summary: 'Создание, просмотр, изменение и отмена своих заказов.', actions: access.authenticated ? ['order create', 'order list', 'order get', 'order update', 'order cancel'] : [], requirement: access.authenticated ? null : 'Вход через сайт Hobbyka.' },
     { id: 'admin_offers', available: access.mode === 'admin' && access.capabilities.admin_all_offers === true, summary: 'Чтение всех КП для менеджера или администратора.', actions: access.mode === 'admin' && access.capabilities.admin_all_offers === true ? ['admin offers list', 'admin offers get'] : [], requirement: access.mode === 'admin' && access.capabilities.admin_all_offers === true ? null : 'Режим admin и capability admin_all_offers.' },
     { id: 'admin_orders', available: access.mode === 'admin' && access.capabilities.admin_all_orders === true, summary: 'Чтение всех заказов для менеджера или администратора.', actions: access.mode === 'admin' && access.capabilities.admin_all_orders === true ? ['admin orders list', 'admin orders get'] : [], requirement: access.mode === 'admin' && access.capabilities.admin_all_orders === true ? null : 'Режим admin и capability admin_all_orders.' },
@@ -285,6 +293,41 @@ const readStdinJson = async (code = 'invalid_json', message = 'Ожидаетс�
   }
 }
 
+const validateInternalOffer = (input) => {
+  const invalid = (field) => { throw new CliError('invalid_argument', `Некорректный тип поля ${field}.`, 2, { field }) }
+  const object = (value, field) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) invalid(field)
+  }
+  const fields = (value, field, strings, numbers, nested = []) => {
+    object(value, field)
+    if (Object.keys(value).some((key) => ![...strings, ...numbers, ...nested].includes(key))) {
+      throw new CliError('invalid_argument', `Неизвестное поле в ${field}; проверьте схему расширенного КП.`, 2)
+    }
+    for (const key of strings) if (key in value && typeof value[key] !== 'string') invalid(`${field}.${key}`)
+    for (const key of numbers) if (key in value && (typeof value[key] !== 'number' || !Number.isFinite(value[key]))) invalid(`${field}.${key}`)
+  }
+  fields(input, 'offer', ['company', 'inn', 'phone', 'email'], [], ['contact', 'items', 'delivery', 'terms', 'services', 'object'])
+  if ('contact' in input) fields(input.contact, 'contact', ['name', 'phone', 'email'], [])
+  if (!Array.isArray(input.items) || !input.items.length) invalid('items')
+  for (const item of input.items) {
+    fields(item, 'items[]', [], ['product_id', 'variant_id', 'quantity', 'price', 'discount', 'markup', 'mounting_price'], ['additional_markups'])
+    if (!('product_id' in item) && !('variant_id' in item)) invalid('items[].product_id|variant_id')
+    if (!('quantity' in item)) invalid('items[].quantity')
+    if ('additional_markups' in item) {
+      if (!Array.isArray(item.additional_markups)) invalid('items[].additional_markups')
+      for (const markup of item.additional_markups) {
+        fields(markup, 'items[].additional_markups[]', ['type', 'name'], ['value'])
+        if (!['CURRENCY', 'PERCENT'].includes(markup.type) || !('value' in markup)) invalid('items[].additional_markups[]')
+      }
+    }
+  }
+  if ('delivery' in input) fields(input.delivery, 'delivery', ['method', 'city', 'address', 'comments'], ['price'])
+  if ('terms' in input) fields(input.terms, 'terms', [], ['production_time_from', 'production_time_to', 'validity_days', 'prepayment_percent', 'warranty_months'])
+  if ('services' in input) fields(input.services, 'services', [], ['assembly_price', 'installation_price'])
+  if ('object' in input) fields(input.object, 'object', ['name', 'city', 'address', 'comments'], [])
+  return input
+}
+
 const recommendation = (flags) => {
   const profile = scalar(flags['recommendation-profile'], 'recommendation-profile', { max: 128 })
   return profile
@@ -292,7 +335,7 @@ const recommendation = (flags) => {
     : undefined
 }
 
-const request = async (baseUrl, route, { method = 'GET', body, token, idempotencyKey } = {}) => {
+const request = async (baseUrl, route, { method = 'GET', body, token, idempotencyKey, privateInput = false } = {}) => {
   const controller = new AbortController()
   const timeoutMs = integer(process.env.HOBBYKA_TIMEOUT_MS, 'HOBBYKA_TIMEOUT_MS', { min: 1000, max: 120000, fallback: DEFAULT_TIMEOUT_MS })
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
@@ -314,7 +357,7 @@ const request = async (baseUrl, route, { method = 'GET', body, token, idempotenc
       const serverError = payload?.error || payload
       throw new CliError(
         scalar(serverError?.code, 'server_error_code', { max: 128 }) || 'hobbyka_request_failed',
-        scalar(serverError?.message, 'server_error_message', { max: 1000 }) || `Hobbyka вернул HTTP ${response.status}.`,
+        privateInput ? `Hobbyka отклонил запрос КП (HTTP ${response.status}); проверьте права и настройки по коду ошибки.` : scalar(serverError?.message, 'server_error_message', { max: 1000 }) || `Hobbyka вернул HTTP ${response.status}.`,
         response.status === 401 || response.status === 403 ? 4 : 5,
         { http_status: response.status, request_id: response.headers.get('x-request-id') || undefined }
       )
@@ -460,9 +503,11 @@ const help = () => ({
     'auth logout',
     'partner <login|complete|status|logout> (совместимый псевдоним auth)',
     'offer create --items <product_id:quantity|variant:variant_id:quantity,...>',
+    'offer create --internal --stdin [--idempotency-key <key>] — КП менеджера: скидки, цены, доставка, сроки, услуги; JSON через stdin',
     'offer status --public-id <id>',
     'offer list',
     'offer revise --public-id <id> --expected-version <n> --items <product_id:quantity|variant:variant_id:quantity,...>',
+    'offer revise --internal --stdin --public-id <id> --expected-version <n> [--idempotency-key <key>] — новая версия своего КП менеджера; полный JSON условий через stdin',
     'offer archive --public-id <id> --expected-version <n>',
     'order create (--items <product_id:quantity,...> | --offer-public-id <id>)',
     'order list',
@@ -714,7 +759,44 @@ const main = async () => {
     return { ok: true, command: 'materials request', data, guidance: buildGuidance(profile, { command: 'materials request' }) }
   }
 
-  if (command === 'offer' && action === 'create') {
+  if (command === 'offer' && (action === 'create' || (action === 'revise' && Object.hasOwn(flags, 'internal')))) {
+    const internal = Object.hasOwn(flags, 'internal')
+    const offerCommand = `offer ${action}`
+    const allowedFlags = internal ? ['internal', 'stdin', 'idempotency-key', 'base-url', ...(action === 'revise' ? ['public-id', 'expected-version'] : [])] : ['items', 'object-name', 'city', 'address', 'comments', 'idempotency-key', 'recommendation-profile', 'base-url']
+    if (positionals.length !== 2 || Object.keys(flags).some((flag) => !allowedFlags.includes(flag))) {
+      throw new CliError('invalid_argument', `Неизвестный флаг КП. Ручные условия передаются как JSON: ${offerCommand} --internal --stdin.`, 2)
+    }
+    if (internal) {
+      if (flags.internal !== true || flags.stdin !== true) throw new CliError('stdin_required', `Используйте ${offerCommand} --internal --stdin и передайте JSON через стандартный ввод.`, 2)
+      if (Object.hasOwn(flags, 'idempotency-key') && (typeof flags['idempotency-key'] !== 'string' || !flags['idempotency-key'].trim())) throw new CliError('invalid_argument', 'Укажите непустое строковое значение --idempotency-key.', 2)
+      const body = validateInternalOffer(await readStdinJson())
+      const internalPath = action === 'revise' ? `/api/partner/v1/commercial-offers/${publicIdentifier(flags['public-id'], 'public-id')}/` : '/api/internal/v1/commercial-offers/'
+      if (action === 'revise') {
+        if (typeof flags['expected-version'] !== 'string') throw new CliError('invalid_argument', 'Укажите числовое значение --expected-version.', 2)
+        body.expected_version = integer(flags['expected-version'], 'expected-version')
+      }
+      requireAuthorized(profile, offerCommand)
+      const verified = serverProfile(await request(baseUrl, '/api/partner/v1/profile/', { token: profile.access_token }))
+      const currentProfile = profileWithVerifiedAccess(profile, { ...verified, scopes: verified?.scopes || [], capabilities: verified?.capabilities || {} })
+      state.profiles[baseUrl] = currentProfile
+      await writeState(state)
+      requireAdmin(currentProfile, offerCommand)
+      const requiredScopes = [...INTERNAL_OFFER_SCOPES, ...(action === 'revise' ? ['partner.offers.write'] : [])]
+      const missingScopes = requiredScopes.filter((scope) => !hasScope(currentProfile, scope))
+      if (missingScopes.length) throw new CliError('insufficient_scope', 'Токен не содержит прав для расширенного КП. После обновления прав выполните повторный вход через сайт: auth logout, затем auth login. Текущая авторизация сохранена.', 4, { required_scopes: missingScopes, guidance: buildGuidance(currentProfile, { command: offerCommand, outcome: 'blocked' }) })
+      if (currentProfile.capabilities.admin_offer_write !== true) throw new CliError('feature_disabled', 'Создание расширенного КП выключено на сервере. Администратору нужно включить эту возможность.', 4, { guidance: buildGuidance(currentProfile, { command: offerCommand, outcome: 'blocked' }) })
+      const idempotencyKey = scalar(flags['idempotency-key'], 'idempotency-key', { max: 128 }) || randomUUID()
+      let result
+      try {
+        result = await request(baseUrl, internalPath, { method: action === 'revise' ? 'PATCH' : 'POST', body, token: currentProfile.access_token, idempotencyKey, privateInput: true })
+      } catch (error) {
+        if (error instanceof CliError) error.details = { ...error.details, idempotency_key: idempotencyKey }
+        throw error
+      }
+      const created = serverProfile(result)
+      const data = Object.fromEntries(['id', 'number', 'public_id', 'status', 'version', 'root_public_id', 'replaces_public_id', 'total', 'currency', 'view_url', 'pdf_url', 'status_url'].filter((key) => created?.[key] !== undefined).map((key) => [key, created[key]]))
+      return { ok: true, command: offerCommand, internal: true, idempotency_key: idempotencyKey, data: { data }, guidance: buildGuidance(currentProfile, { command: offerCommand }) }
+    }
     requireContact(profile, 'offer create')
     if (!profile.access_token) throw new CliError('contact_required', 'Перед созданием КП зарегистрируйте контакт.', 3, { guidance: buildGuidance(profile, { command: 'offer create', outcome: 'blocked' }) })
     requireOfferCreate(profile)
